@@ -333,7 +333,7 @@ app.get('/api/students', async (req, res) => {
   if (req.query.options === '1' || req.query.options === 'true') {
     const params = req.user.role === 'teacher' ? [req.user.id] : []
     const where = req.user.role === 'teacher' ? ' WHERE teacher_id = ?' : ''
-    return res.json({ data: await query(`SELECT id,full_name,grade_level,section,teacher_id FROM students${where} ORDER BY grade_level,section,full_name`, params) })
+    return res.json({ data: await query(`SELECT id,lrn,full_name,grade_level,section,teacher_id FROM students${where} ORDER BY grade_level,section,full_name`, params) })
   }
   const params = []
   let where = ' WHERE 1=1'
