@@ -255,6 +255,7 @@ function progressPeriod(value, granularity) {
 function requireRole(req, roles) { assert(roles.includes(req.user.role), 403, 'You are not authorized to perform this action.') }
 function requireTeacherOwn(req, student) { assert(req.user.role !== 'teacher' || Number(student.teacher_id) === Number(req.user.id), 403) }
 function uploadSize(file) { return `${(file.size / 1048576).toFixed(2)} MB` }
+function hasSavedAssessmentSql(studentAlias = 's') { return `EXISTS (SELECT 1 FROM assessments saved_assessment WHERE saved_assessment.student_id=${studentAlias}.id)` }
 
 app.get('/up', (_req, res) => res.status(200).send('OK'))
 app.get('/api/health', (_req, res) => res.json({ status: 'ok' }))
@@ -358,10 +359,10 @@ app.get('/api/students', async (req, res) => {
   let where = ' WHERE 1=1'
   if (req.user.role === 'teacher') { where += ' AND s.teacher_id = ?'; params.push(req.user.id) }
   if (req.query.section && req.query.section !== 'All Sections') { where += ' AND s.section = ?'; params.push(req.query.section) }
-  if (req.query.reading_level === 'other') where += " AND (s.reading_profile IS NULL OR s.reading_profile NOT IN ('Independent','Instructional','Frustration'))"
-  else if (req.query.reading_level) { where += ' AND s.reading_profile = ?'; params.push(req.query.reading_level) }
+  if (req.query.reading_level === 'other') where += ` AND (NOT ${hasSavedAssessmentSql()} OR s.reading_profile IS NULL OR s.reading_profile NOT IN ('Independent','Instructional','Frustration'))`
+  else if (req.query.reading_level) { where += ` AND ${hasSavedAssessmentSql()} AND s.reading_profile = ?`; params.push(req.query.reading_level) }
   if (req.query.search) { const term = searchLike(req.query.search); where += ' AND (s.full_name LIKE ? OR s.lrn LIKE ?)'; params.push(term, term) }
-  const sql = `SELECT s.id,s.lrn,s.full_name,s.section,s.grade_level,s.teacher_id,s.date_enrolled,s.profile_image,s.parent_guardian,s.contact_number,s.reading_profile,s.score,t.full_name AS teacher_name,(SELECT a.assessment_date FROM assessments a WHERE a.student_id=s.id ORDER BY a.assessment_date DESC,a.id DESC LIMIT 1) AS latest_assessment FROM students s LEFT JOIN users t ON t.id=s.teacher_id${where} ORDER BY s.grade_level,s.section,s.full_name`
+  const sql = `SELECT s.id,s.lrn,s.full_name,s.section,s.grade_level,s.teacher_id,s.date_enrolled,s.profile_image,s.parent_guardian,s.contact_number,CASE WHEN ${hasSavedAssessmentSql()} THEN s.reading_profile ELSE NULL END AS reading_profile,CASE WHEN ${hasSavedAssessmentSql()} THEN COALESCE(s.score,0) ELSE 0 END AS score,t.full_name AS teacher_name,(SELECT a.assessment_date FROM assessments a WHERE a.student_id=s.id ORDER BY a.assessment_date DESC,a.id DESC LIMIT 1) AS latest_assessment FROM students s LEFT JOIN users t ON t.id=s.teacher_id${where} ORDER BY s.grade_level,s.section,s.full_name`
   const isPaginated = 'page' in req.query || 'per_page' in req.query
   const includeSections = req.query.include_options === '1' || !isPaginated
   const [page, sections, teachers] = await Promise.all([
@@ -401,6 +402,7 @@ app.get('/api/students/:id/details', async (req, res) => {
     query('SELECT * FROM remedial_sessions WHERE student_id=? ORDER BY session_date DESC,id DESC', [student.id]),
     query('SELECT a.*,r.focus_area,r.session_type,u.full_name AS recorded_by_name FROM remedial_attendance a LEFT JOIN remedial_sessions r ON r.id=a.session_id LEFT JOIN users u ON u.id=a.recorded_by WHERE a.student_id=? ORDER BY a.attendance_date DESC,a.id DESC', [student.id]),
   ])
+  if (!assessments.length) { student.reading_profile = null; student.score = 0 }
   res.json({ student, assessments, progress, endorsements, sessions, attendance })
 })
 app.get('/api/students/:id/image', async (req, res) => {
@@ -410,9 +412,11 @@ app.get('/api/students/:id/image', async (req, res) => {
   sendFile(res, student.profile_image)
 })
 app.get('/api/students/:id', async (req, res) => {
-  const student = await one('SELECT * FROM students WHERE id=?', [req.params.id])
+  const student = await one(`SELECT s.*,${hasSavedAssessmentSql()} AS has_saved_assessment FROM students s WHERE s.id=?`, [req.params.id])
   assert(student, 404, 'Pupil not found.')
   requireTeacherOwn(req, student)
+  if (!Number(student.has_saved_assessment)) { student.reading_profile = null; student.score = 0 }
+  delete student.has_saved_assessment
   res.json({ data: student })
 })
 app.put('/api/students/:id', imageUpload.single('profile_image'), async (req, res) => {
@@ -441,6 +445,7 @@ app.get('/api/dashboard', async (req, res) => {
   const scope = teacher ? ' WHERE teacher_id=?' : ''
   const scopeParams = teacher ? [req.user.id] : []
   const studentScope = teacher ? 's.teacher_id=? AND ' : ''
+  const hasAssessment = hasSavedAssessmentSql('p')
   const metricsSql = `SELECT sm.students,sm.independent,sm.instructional,sm.frustration,sm.other,
     (SELECT COUNT(*) FROM assessments a JOIN students s ON s.id=a.student_id WHERE ${studentScope}1=1) AS assessments,
     (SELECT COUNT(*) FROM endorsements e JOIN students s ON s.id=e.student_id WHERE e.status='Pending'${teacher ? ' AND s.teacher_id=?' : ''}) AS pending_endorsements,
@@ -448,7 +453,7 @@ app.get('/api/dashboard', async (req, res) => {
     (SELECT COUNT(DISTINCT s.id) FROM students s JOIN remedial_sessions rs ON rs.student_id=s.id WHERE ${studentScope}rs.status IN ('Scheduled','In Progress')) AS remedial_pupils,
     ${teacher ? '0' : "(SELECT COUNT(*) FROM users WHERE role='teacher' AND status='active')"} AS teachers,
     attendance.present_attendance,attendance.absent_attendance
-    FROM (SELECT COUNT(*) students,COALESCE(SUM(reading_profile='Independent'),0) independent,COALESCE(SUM(reading_profile='Instructional'),0) instructional,COALESCE(SUM(reading_profile='Frustration'),0) frustration,COALESCE(SUM(reading_profile IS NULL OR reading_profile NOT IN ('Independent','Instructional','Frustration')),0) other FROM students${scope}) sm
+    FROM (SELECT COUNT(*) students,COALESCE(SUM(${hasAssessment} AND p.reading_profile='Independent'),0) independent,COALESCE(SUM(${hasAssessment} AND p.reading_profile='Instructional'),0) instructional,COALESCE(SUM(${hasAssessment} AND p.reading_profile='Frustration'),0) frustration,COALESCE(SUM(NOT ${hasAssessment} OR p.reading_profile IS NULL OR p.reading_profile NOT IN ('Independent','Instructional','Frustration')),0) other FROM students p${scope}) sm
     CROSS JOIN (SELECT COALESCE(SUM(ra.status='Present'),0) present_attendance,COALESCE(SUM(ra.status='Absent'),0) absent_attendance FROM remedial_attendance ra JOIN students attendance_student ON attendance_student.id=ra.student_id${teacher ? ' WHERE attendance_student.teacher_id=?' : ''}) attendance`
   const metricsParams = [
     ...scopeParams,
@@ -460,9 +465,9 @@ app.get('/api/dashboard', async (req, res) => {
   ]
   const [metrics, grades, recentAssessments, support, progress, upcoming, materials] = await Promise.all([
     one(metricsSql, metricsParams),
-    query(`SELECT grade_level,SUM(reading_profile='Independent') independent,SUM(reading_profile='Instructional') instructional,SUM(reading_profile='Frustration') frustration,SUM(reading_profile IS NULL OR reading_profile NOT IN ('Independent','Instructional','Frustration')) other FROM students${scope} GROUP BY grade_level ORDER BY grade_level`, scopeParams),
+    query(`SELECT p.grade_level,SUM(${hasAssessment} AND p.reading_profile='Independent') independent,SUM(${hasAssessment} AND p.reading_profile='Instructional') instructional,SUM(${hasAssessment} AND p.reading_profile='Frustration') frustration,SUM(NOT ${hasAssessment} OR p.reading_profile IS NULL OR p.reading_profile NOT IN ('Independent','Instructional','Frustration')) other FROM students p${scope} GROUP BY p.grade_level ORDER BY p.grade_level`, scopeParams),
     query(`SELECT a.id,s.full_name,s.grade_level,a.tool,a.total_score,a.profile,a.assessment_date FROM assessments a JOIN students s ON s.id=a.student_id WHERE ${studentScope}1=1 ORDER BY a.assessment_date DESC,a.id DESC LIMIT 5`, scopeParams),
-    query(`SELECT id,full_name,grade_level,section,reading_profile,score FROM students${scope}${teacher ? ' AND' : ' WHERE'} reading_profile IN ('Frustration','Low Emerging Reader') ORDER BY full_name LIMIT 5`, scopeParams),
+    query(`SELECT p.id,p.full_name,p.grade_level,p.section,p.reading_profile,p.score FROM students p${scope}${teacher ? ' AND' : ' WHERE'} ${hasSavedAssessmentSql('p')} AND p.reading_profile IN ('Frustration','Low Emerging Reader') ORDER BY p.full_name LIMIT 5`, scopeParams),
     query(`SELECT pu.id,pu.student_id,pu.previous_profile,pu.current_profile,pu.trend,pu.update_date,s.full_name,s.grade_level,s.section FROM progress_updates pu JOIN students s ON s.id=pu.student_id WHERE ${studentScope}1=1 ORDER BY pu.update_date DESC LIMIT 6`, scopeParams),
     query(`SELECT rs.id,rs.session_date,rs.start_time,rs.session_type,rs.status,s.full_name,s.grade_level,s.section FROM remedial_sessions rs JOIN students s ON s.id=rs.student_id WHERE ${studentScope}rs.session_date>=CURDATE() ORDER BY rs.session_date,rs.start_time LIMIT 5`, scopeParams),
     query(`SELECT lm.title,lm.material_type,md.given_to,md.grade_level,md.date_given,u.full_name given_by_name FROM material_distribution md JOIN learning_materials lm ON lm.id=md.material_id LEFT JOIN users u ON u.id=md.given_by LEFT JOIN students s ON s.full_name=md.given_to WHERE ${teacher ? 's.teacher_id=? AND ' : ''}1=1 ORDER BY md.date_given DESC LIMIT 6`, teacher ? [req.user.id] : []),
@@ -777,7 +782,7 @@ app.get('/api/teachers', async (req,res)=>{
 app.get('/api/teachers/principal', async (req,res)=>{requireRole(req,adminRoles);const p=await one("SELECT id,full_name,email,status,joined_date FROM users WHERE role='principal' ORDER BY id LIMIT 1");assert(p,404,'Principal account not found.');res.json({data:p})})
 app.put('/api/teachers/principal', async (req,res)=>{requireRole(req,['principal']);const p=await one("SELECT id FROM users WHERE role='principal' ORDER BY id LIMIT 1");assert(p,404,'Principal account not found.');await query('UPDATE users SET full_name=?,email=? WHERE id=?',[req.body.full_name,req.body.email,p.id]);res.json({message:'Principal account updated.'})})
 app.post('/api/teachers/principal/:action', async (req,res)=>{requireRole(req,['principal']);const p=await one("SELECT id,status FROM users WHERE role='principal' ORDER BY id LIMIT 1");assert(p,404,'Principal account not found.');if(req.params.action==='toggle'){await query('UPDATE users SET status=? WHERE id=?',[p.status==='active'?'inactive':'active',p.id]);invalidateUserAuth(p.id)}else if(req.params.action==='reset-password')await query('UPDATE users SET password=? WHERE id=?',[await bcrypt.hash('password',10),p.id]);else fail(404,'Not found.');res.json({message:req.params.action==='reset-password'?'Principal account reset. Temporary password: password':'Principal account status updated.'})})
-app.get('/api/teachers/:id/profile', async (req,res)=>{assert(adminRoles.includes(req.user.role)||Number(req.user.id)===Number(req.params.id),403);const teacher=await one("SELECT id,full_name,email,section,grade_level,status,joined_date,profile_image FROM users WHERE id=? AND role='teacher'",[req.params.id]);assert(teacher,404,'Teacher not found.');const [students,assessments,sessions]=await Promise.all([query('SELECT * FROM students WHERE teacher_id=? ORDER BY full_name',[req.params.id]),query('SELECT a.*,s.full_name FROM assessments a JOIN students s ON s.id=a.student_id WHERE s.teacher_id=? ORDER BY a.assessment_date DESC LIMIT 20',[req.params.id]),query('SELECT r.* FROM remedial_sessions r JOIN students s ON s.id=r.student_id WHERE s.teacher_id=? ORDER BY r.session_date DESC LIMIT 20',[req.params.id])]);res.json({teacher,students,assessments,sessions})})
+app.get('/api/teachers/:id/profile', async (req,res)=>{assert(adminRoles.includes(req.user.role)||Number(req.user.id)===Number(req.params.id),403);const teacher=await one("SELECT id,full_name,email,section,grade_level,status,joined_date,profile_image FROM users WHERE id=? AND role='teacher'",[req.params.id]);assert(teacher,404,'Teacher not found.');const [students,assessments,sessions]=await Promise.all([query(`SELECT s.id,s.lrn,s.full_name,s.section,s.grade_level,s.teacher_id,s.date_enrolled,s.profile_image,s.parent_guardian,s.contact_number,CASE WHEN ${hasSavedAssessmentSql('s')} THEN s.reading_profile ELSE NULL END AS reading_profile,CASE WHEN ${hasSavedAssessmentSql('s')} THEN COALESCE(s.score,0) ELSE 0 END AS score FROM students s WHERE s.teacher_id=? ORDER BY s.full_name`,[req.params.id]),query('SELECT a.*,s.full_name FROM assessments a JOIN students s ON s.id=a.student_id WHERE s.teacher_id=? ORDER BY a.assessment_date DESC LIMIT 20',[req.params.id]),query('SELECT r.* FROM remedial_sessions r JOIN students s ON s.id=r.student_id WHERE s.teacher_id=? ORDER BY r.session_date DESC LIMIT 20',[req.params.id])]);res.json({teacher,students,assessments,sessions})})
 app.post('/api/teachers', async (req,res)=>{requireRole(req,['principal']);const b=req.body;assert(b.full_name&&b.email,422,'Name and email are required.');assert(!await one('SELECT id FROM users WHERE email=?',[b.email]),422,'Email is already in use.');const id=await insert("INSERT INTO users (full_name,email,section,grade_level,password,role,status,joined_date) VALUES (?,?,?,? ,?,'teacher','active',CURDATE())",[b.full_name,b.email,b.section||null,b.grade_level||null,await bcrypt.hash('password',10)]);res.status(201).json({message:'Teacher account created successfully!',id,temporary_password:'password'})})
 app.put('/api/teachers/:id', async (req,res)=>{requireRole(req,['principal']);const b=req.body;const teacher=await one("SELECT id FROM users WHERE id=? AND role='teacher'",[req.params.id]);assert(teacher,404,'Teacher not found.');assert(!await one('SELECT id FROM users WHERE email=? AND id<>?',[b.email,req.params.id]),422,'Email is already in use.');await query('UPDATE users SET full_name=?,email=?,section=?,grade_level=? WHERE id=?',[b.full_name,b.email,b.section||null,b.grade_level||null,req.params.id]);res.json({message:'Teacher profile updated.'})})
 app.post('/api/teachers/:id/:action', async (req,res)=>{requireRole(req,['principal']);const teacher=await one("SELECT id,status FROM users WHERE id=? AND role='teacher'",[req.params.id]);assert(teacher,404,'Teacher not found.');if(req.params.action==='toggle'){await query('UPDATE users SET status=? WHERE id=?',[teacher.status==='active'?'inactive':'active',teacher.id]);invalidateUserAuth(teacher.id)}else if(req.params.action==='reset-password')await query('UPDATE users SET password=? WHERE id=?',[await bcrypt.hash('password',10),teacher.id]);else if(req.params.action==='delete'){await query('DELETE FROM users WHERE id=?',[teacher.id]);invalidateUserAuth(teacher.id)}else fail(404,'Not found.');res.json({message:req.params.action==='reset-password'?'Teacher account reset. Temporary password: password':'Teacher account updated.'})})
@@ -792,7 +797,7 @@ app.delete('/api/settings/logo', async (req,res)=>{requireRole(req,adminRoles);a
 app.get('/api/reports', async (req,res)=>{
   const teacher=req.user.role==='teacher';const params=[];let where=' WHERE 1=1';if(teacher){where+=' AND r.generated_by=?';params.push(req.user.id)}if(req.query.search){const q=searchLike(req.query.search);where+=' AND (r.report_title LIKE ? OR r.report_type LIKE ? OR r.status LIKE ?)';params.push(q,q,q)}
   const sql=`SELECT r.*,u.full_name generator_name FROM reports r LEFT JOIN users u ON u.id=r.generated_by${where} ORDER BY r.created_at DESC,r.id DESC`;const countSql=`SELECT COUNT(*) AS total FROM reports r${where}`;const page=await paginated(req,sql,params,countSql);const data=page?.data||await query(sql,params)
-  const [total,avg,assessed]=await Promise.all([one(`SELECT COUNT(*) n FROM reports r${where}`,params),one(`SELECT AVG(score) average_score FROM students WHERE score>0${teacher?' AND teacher_id=?':''}`,teacher?[req.user.id]:[]),one(`SELECT COUNT(*) n FROM assessments a JOIN students s ON s.id=a.student_id${teacher?' WHERE s.teacher_id=?':''}`,teacher?[req.user.id]:[])])
+  const [total,avg,assessed]=await Promise.all([one(`SELECT COUNT(*) n FROM reports r${where}`,params),one(`SELECT AVG(s.score) average_score FROM students s WHERE s.score>0 AND ${hasSavedAssessmentSql('s')}${teacher?' AND s.teacher_id=?':''}`,teacher?[req.user.id]:[]),one(`SELECT COUNT(*) n FROM assessments a JOIN students s ON s.id=a.student_id${teacher?' WHERE s.teacher_id=?':''}`,teacher?[req.user.id]:[])])
   res.json({data,total_reports:Number(total.n),average_score:Number(avg.average_score||0),total_assessed:Number(assessed.n),...(page?{pagination:page.pagination}:{})})
 })
 app.post('/api/reports', async (req,res)=>{
