@@ -130,11 +130,18 @@ function activityLabel(req) {
   if (path === '/profile/image') return 'changed their profile photo'
   if (path === '/profile/password') return 'updated their account security settings'
   if (path === '/settings') return 'updated school settings'
+  if (path === '/settings/logo' && method === 'POST') return 'updated the school logo'
+  if (path === '/settings/logo' && method === 'DELETE') return 'removed the school logo'
   if (path === '/reports') return 'generated a report'
   if (path === '/teachers') return 'added a teacher account'
   if (/^\/teachers\/\d+$/.test(path) && method === 'PUT') return 'updated a teacher account'
   if (/^\/teachers\/\d+\/(toggle|reset-password|delete)$/.test(path)) return 'updated a teacher account'
   if (path === '/teachers/principal') return 'updated the principal account'
+  if (/^\/users\/\d+$/.test(path) && method === 'PUT') return 'updated a staff account'
+  if (/^\/users\/\d+\/(toggle|reset-password)$/.test(path)) return 'changed a staff account'
+  if (path === '/users' && method === 'POST') return 'added a staff account'
+  if (/^\/remedial-sessions\/\d+$/.test(path) && method === 'DELETE') return 'removed a remedial session'
+  if (/^\/remedial-sessions\/\d+$/.test(path) && method === 'PUT') return 'updated a remedial session'
   if (path.startsWith('/grade-categories')) return 'updated reading grade categories'
   return `made changes in ${path.split('/').filter(Boolean)[0]?.replaceAll('-', ' ') || 'the system'}`
 }
@@ -342,10 +349,18 @@ app.get('/api/auth/me', (req, res) => res.json({ user: userView(req.user) }))
 app.get('/api/notifications', async (req, res) => {
   await ensureNotificationTable()
   const afterId = Math.max(0, Number.parseInt(req.query.after_id || '0', 10) || 0)
-  const notifications = afterId
-    ? await query('SELECT id,message,created_at FROM system_notifications WHERE id>? ORDER BY id ASC LIMIT 25', [afterId])
-    : await query('SELECT id,message,created_at FROM system_notifications WHERE created_at>=NOW()-INTERVAL 30 SECOND ORDER BY id DESC LIMIT 10', [])
-  res.json({ data: afterId ? notifications : notifications.reverse() })
+  const readAfterId = Math.max(0, Number.parseInt(req.query.read_after_id || '0', 10) || 0)
+  const recent = req.query.recent === '1' || afterId === 0
+  const [notifications, unread, latest] = await Promise.all([
+    recent
+      ? query('SELECT id,message,created_at FROM system_notifications ORDER BY id DESC LIMIT 50', [])
+      : query('SELECT id,message,created_at FROM system_notifications WHERE id>? ORDER BY id ASC LIMIT 100', [afterId]),
+    req.query.read_after_id === undefined
+      ? Promise.resolve({ total: 0 })
+      : one('SELECT COUNT(*) AS total FROM system_notifications WHERE id>?', [readAfterId]),
+    one('SELECT COALESCE(MAX(id),0) AS id FROM system_notifications'),
+  ])
+  res.json({ data: notifications, unread_count: Number(unread.total || 0), latest_id: Number(latest.id || 0) })
 })
 app.post('/api/auth/logout', async (req, res) => { await recordNotification(`${req.user.full_name} logged out`); await query('DELETE FROM personal_access_tokens WHERE id = ?', [req.apiTokenId]); invalidateAuthUser(req.apiTokenId); res.json({ message: 'Logged out.' }) })
 
