@@ -366,17 +366,17 @@ app.get('/api/notifications', async (req, res) => {
 app.get('/api/audit-log', async (req, res) => {
   if (!adminRoles.includes(req.user.role)) return fail(403, 'Only the Principal or Reading Coordinator can access the audit log.')
   await ensureNotificationTable()
-  const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1)
-  const perPage = Math.min(100, Math.max(10, Number.parseInt(req.query.per_page || '25', 10) || 25))
   const search = String(req.query.search || '').trim().slice(0, 100)
   const where = search ? ' WHERE message LIKE ?' : ''
   const searchParams = search ? [`%${search}%`] : []
-  const [rows, count] = await Promise.all([
-    query(`SELECT id,message,created_at FROM system_notifications${where} ORDER BY id DESC LIMIT ? OFFSET ?`, [...searchParams, perPage, (page - 1) * perPage]),
-    one(`SELECT COUNT(*) AS total FROM system_notifications${where}`, searchParams),
-  ])
-  const total = Number(count.total || 0)
-  res.json({ data: rows, pagination: { current_page: page, per_page: perPage, total, last_page: Math.max(1, Math.ceil(total / perPage)) } })
+  const pageRequest = { query: { ...req.query, page: req.query.page || '1', per_page: req.query.per_page || '25' } }
+  const result = await paginated(
+    pageRequest,
+    `SELECT id,message,created_at FROM system_notifications${where} ORDER BY id DESC`,
+    searchParams,
+    `SELECT COUNT(*) AS total FROM system_notifications${where}`,
+  )
+  res.json(result)
 })
 app.post('/api/auth/logout', async (req, res) => { await recordNotification(`${req.user.full_name} logged out`); await query('DELETE FROM personal_access_tokens WHERE id = ?', [req.apiTokenId]); invalidateAuthUser(req.apiTokenId); res.json({ message: 'Logged out.' }) })
 
