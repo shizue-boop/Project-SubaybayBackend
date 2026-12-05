@@ -52,7 +52,6 @@ const authCacheTtlMs = Math.max(0, Number(process.env.AUTH_CACHE_TTL_MS || 10000
 const maxCachedAuthUsers = 2000
 const authUserCache = new Map()
 let notificationTableReady
-let auditLogTableReady
 let profileImagesTableReady
 
 async function ensureNotificationTable() {
@@ -75,36 +74,6 @@ async function recordNotification(message) {
     await query('INSERT INTO system_notifications (message) VALUES (?)', [message.slice(0, 255)])
   } catch (error) {
     console.warn(JSON.stringify({ event: 'notification_write_failed', message: error.message }))
-  }
-}
-
-async function ensureAuditLogTable() {
-  if (!auditLogTableReady) {
-    auditLogTableReady = query(`CREATE TABLE IF NOT EXISTS system_audit_log (
-      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-      actor_id BIGINT UNSIGNED NULL,
-      actor_name VARCHAR(255) NOT NULL,
-      actor_role VARCHAR(50) NOT NULL,
-      action VARCHAR(255) NOT NULL,
-      method VARCHAR(10) NOT NULL,
-      endpoint VARCHAR(255) NOT NULL,
-      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (id),
-      KEY idx_system_audit_created_at (created_at),
-      KEY idx_system_audit_actor (actor_id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`)
-      .catch((error) => { auditLogTableReady = null; throw error })
-  }
-  await auditLogTableReady
-}
-
-async function recordAuditLog(user, method, endpoint, action) {
-  try {
-    await ensureAuditLogTable()
-    await query('INSERT INTO system_audit_log (actor_id,actor_name,actor_role,action,method,endpoint) VALUES (?,?,?,?,?,?)',
-      [user?.id || null, user?.full_name || 'System', user?.role || 'system', action.slice(0, 255), method.slice(0, 10), endpoint.slice(0, 255)])
-  } catch (error) {
-    console.warn(JSON.stringify({ event: 'audit_log_write_failed', message: error.message }))
   }
 }
 
@@ -310,7 +279,6 @@ app.post('/api/auth/login', async (req, res) => {
   const tokenHash = crypto.createHash('sha256').update(plain).digest('hex')
   const tokenId = await insert('INSERT INTO personal_access_tokens (tokenable_type, tokenable_id, name, token, abilities, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())', ['App\\Models\\User', user.id, 'reading-web', tokenHash, '["*"]'])
   await recordNotification(`${user.full_name} logged in`)
-  await recordAuditLog(user, req.method, '/auth/login', 'logged in')
   res.json({ token: `${tokenId}|${plain}`, user: userView(user) })
 })
 
@@ -336,7 +304,6 @@ app.post('/api/auth/register', async (req, res) => {
   const id = await insert('INSERT INTO users (full_name,email,password,role,section,grade_level,status,joined_date) VALUES (?,?,?,?,NULL,NULL,?,CURDATE())', [fullName, email, await bcrypt.hash(password, 10), role, status])
   const details = { Role: principalExists ? 'Assigned by Principal' : 'Principal', Name: fullName, Email: email }
   await recordNotification(principalExists ? `${fullName} submitted a staff account request` : `${fullName} set up the Principal account`)
-  await recordAuditLog({ id, full_name: fullName, role }, req.method, '/auth/register', principalExists ? 'submitted an account request' : 'created the initial Principal account')
   res.status(201).json({ message: principalExists ? 'Registration submitted. The Principal will assign your role and activate your account.' : 'Principal account created successfully.', details, id, principal_setup: !principalExists })
 })
 
@@ -372,7 +339,6 @@ app.use('/api', async (req, res, next) => {
       res.on('finish', () => {
         if (res.statusCode >= 200 && res.statusCode < 400) {
           void recordNotification(message)
-          void recordAuditLog(user, req.method, apiPath, action)
         }
       })
     }
@@ -399,20 +365,20 @@ app.get('/api/notifications', async (req, res) => {
 })
 app.get('/api/audit-log', async (req, res) => {
   if (!adminRoles.includes(req.user.role)) return fail(403, 'Only the Principal or Reading Coordinator can access the audit log.')
-  await ensureAuditLogTable()
+  await ensureNotificationTable()
   const page = Math.max(1, Number.parseInt(req.query.page || '1', 10) || 1)
   const perPage = Math.min(100, Math.max(10, Number.parseInt(req.query.per_page || '25', 10) || 25))
   const search = String(req.query.search || '').trim().slice(0, 100)
-  const where = search ? ' WHERE actor_name LIKE ? OR actor_role LIKE ? OR action LIKE ? OR endpoint LIKE ?' : ''
-  const searchParams = search ? Array(4).fill(`%${search}%`) : []
+  const where = search ? ' WHERE message LIKE ?' : ''
+  const searchParams = search ? [`%${search}%`] : []
   const [rows, count] = await Promise.all([
-    query(`SELECT id,actor_name,actor_role,action,method,endpoint,created_at FROM system_audit_log${where} ORDER BY id DESC LIMIT ? OFFSET ?`, [...searchParams, perPage, (page - 1) * perPage]),
-    one(`SELECT COUNT(*) AS total FROM system_audit_log${where}`, searchParams),
+    query(`SELECT id,message,created_at FROM system_notifications${where} ORDER BY id DESC LIMIT ? OFFSET ?`, [...searchParams, perPage, (page - 1) * perPage]),
+    one(`SELECT COUNT(*) AS total FROM system_notifications${where}`, searchParams),
   ])
   const total = Number(count.total || 0)
   res.json({ data: rows, pagination: { current_page: page, per_page: perPage, total, last_page: Math.max(1, Math.ceil(total / perPage)) } })
 })
-app.post('/api/auth/logout', async (req, res) => { await recordNotification(`${req.user.full_name} logged out`); await recordAuditLog(req.user, req.method, '/auth/logout', 'logged out'); await query('DELETE FROM personal_access_tokens WHERE id = ?', [req.apiTokenId]); invalidateAuthUser(req.apiTokenId); res.json({ message: 'Logged out.' }) })
+app.post('/api/auth/logout', async (req, res) => { await recordNotification(`${req.user.full_name} logged out`); await query('DELETE FROM personal_access_tokens WHERE id = ?', [req.apiTokenId]); invalidateAuthUser(req.apiTokenId); res.json({ message: 'Logged out.' }) })
 
 app.get('/api/students', async (req, res) => {
   if (req.query.options === '1' || req.query.options === 'true') {
