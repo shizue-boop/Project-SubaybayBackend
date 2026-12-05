@@ -154,8 +154,8 @@ const auditCategorySql = `CASE
   WHEN message LIKE '%remedial attendance%' THEN 'Attendance'
   WHEN message LIKE '%learning material%' THEN 'Learning Materials'
   WHEN message LIKE '%report%' THEN 'Reports'
-  WHEN message LIKE '%school settings%' OR message LIKE '%school logo%' OR message LIKE '%schedule%' OR message LIKE '%reading grade categories%' THEN 'Settings'
-  WHEN message LIKE '%profile%' OR message LIKE '%account%' OR message LIKE '%staff%' OR message LIKE '%Principal%' THEN 'User Management'
+  WHEN message LIKE '%settings%' OR message LIKE '%school logo%' OR message LIKE '%schedule%' OR message LIKE '%reading grade categories%' THEN 'Settings'
+  WHEN message LIKE '%profile%' OR message LIKE '%account%' OR message LIKE '%staff%' OR message LIKE '%Principal%' OR message LIKE '%users%' OR message LIKE '%teacher%' THEN 'User Management'
   ELSE 'Other'
 END`
 
