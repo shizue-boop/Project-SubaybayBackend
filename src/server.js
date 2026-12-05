@@ -146,6 +146,19 @@ function activityLabel(req) {
   return `made changes in ${path.split('/').filter(Boolean)[0]?.replaceAll('-', ' ') || 'the system'}`
 }
 
+const auditCategorySql = `CASE
+  WHEN message LIKE '%logged in%' OR message LIKE '%logged out%' THEN 'Dashboard'
+  WHEN message LIKE '%pupil%' OR message LIKE '%reading assessment%' OR message LIKE '%reading progress%' THEN 'Pupils'
+  WHEN message LIKE '%endorsement%' THEN 'Endorsement & Approval'
+  WHEN message LIKE '%remedial session%' THEN 'Remedial Monitoring'
+  WHEN message LIKE '%remedial attendance%' THEN 'Attendance'
+  WHEN message LIKE '%learning material%' THEN 'Learning Materials'
+  WHEN message LIKE '%report%' THEN 'Reports'
+  WHEN message LIKE '%school settings%' OR message LIKE '%school logo%' OR message LIKE '%schedule%' OR message LIKE '%reading grade categories%' THEN 'Settings'
+  WHEN message LIKE '%profile%' OR message LIKE '%account%' OR message LIKE '%staff%' OR message LIKE '%Principal%' THEN 'User Management'
+  ELSE 'Other'
+END`
+
 function cachedAuthUser(tokenId, tokenHash) {
   const entry = authUserCache.get(String(tokenId))
   if (!entry || entry.tokenHash !== tokenHash || entry.expiresAt <= Date.now()) {
@@ -367,13 +380,17 @@ app.get('/api/audit-log', async (req, res) => {
   if (!adminRoles.includes(req.user.role)) return fail(403, 'Only the Principal or Reading Coordinator can access the audit log.')
   await ensureNotificationTable()
   const search = String(req.query.search || '').trim().slice(0, 100)
-  const where = search ? ' WHERE message LIKE ?' : ''
-  const searchParams = search ? [`%${search}%`] : []
+  const categories = ['Dashboard', 'Pupils', 'Endorsement & Approval', 'Remedial Monitoring', 'Attendance', 'Learning Materials', 'Reports', 'User Management', 'Settings', 'Other']
+  const filters = []
+  const filterParams = []
+  if (search) { filters.push('message LIKE ?'); filterParams.push(`%${search}%`) }
+  if (categories.includes(req.query.category)) { filters.push(`(${auditCategorySql}) = ?`); filterParams.push(req.query.category) }
+  const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : ''
   const pageRequest = { query: { ...req.query, page: req.query.page || '1', per_page: req.query.per_page || '25' } }
   const result = await paginated(
     pageRequest,
-    `SELECT id,message,created_at FROM system_notifications${where} ORDER BY id DESC`,
-    searchParams,
+    `SELECT id,message,created_at,${auditCategorySql} AS category FROM system_notifications${where} ORDER BY id DESC`,
+    filterParams,
     `SELECT COUNT(*) AS total FROM system_notifications${where}`,
   )
   res.json(result)
