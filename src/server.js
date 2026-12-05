@@ -361,6 +361,7 @@ app.use('/api', async (req, res, next) => {
 
 app.get('/api/auth/me', (req, res) => res.json({ user: userView(req.user) }))
 app.get('/api/notifications', async (req, res) => {
+  if (!adminRoles.includes(req.user.role)) return res.json({ data: [], unread_count: 0, latest_id: 0 })
   await ensureNotificationTable()
   const afterId = Math.max(0, Number.parseInt(req.query.after_id || '0', 10) || 0)
   const readAfterId = Math.max(0, Number.parseInt(req.query.read_after_id || '0', 10) || 0)
